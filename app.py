@@ -16,6 +16,28 @@ lock=threading.Lock()
 active_jobs=set()
 cancel_jobs=set()
 job_guard=threading.Lock()
+json_guard=threading.RLock()
+
+def read_json(path):
+    with json_guard:
+        for attempt in range(20):
+            try: return json.loads(path.read_text(encoding="utf-8"))
+            except PermissionError:
+                if attempt == 19: raise
+                time.sleep(.025)
+
+def write_json(path, value):
+    with json_guard:
+        tmp=path.with_name(path.name+"."+uuid.uuid4().hex+".tmp")
+        try:
+            tmp.write_text(json.dumps(value), encoding="utf-8")
+            for attempt in range(20):
+                try: tmp.replace(path); break
+                except PermissionError:
+                    if attempt == 19: raise
+                    time.sleep(.025)
+        finally:
+            tmp.unlink(missing_ok=True)
 @app.get('/')
 def home(): return FileResponse(ROOT/'static/index.html')
 def folder(s):
@@ -23,9 +45,9 @@ def folder(s):
     p=DATA/s
     if not p.is_dir(): raise HTTPException(404)
     return p
-def read(p): return json.loads((p/'session.json').read_text())
+def read(p): return read_json(p/'session.json')
 def write(p,d):
-    q=p/'session.tmp'; q.write_text(json.dumps(d,indent=2)); q.replace(p/'session.json')
+    write_json(p/'session.json',d)
 @app.get('/api/sessions')
 def sessions(): return sorted([read(p) for p in DATA.iterdir() if p.is_dir() and (p/'session.json').exists()],key=lambda x:x['created'],reverse=True)
 @app.post('/api/sessions')
@@ -47,7 +69,7 @@ async def save(file:UploadFile=File(...),name:str=Form('Experiment')):
 def video(s:str):
     p=folder(s); return FileResponse(p/read(p)['file'])
 class Config(BaseModel):
-    methods:list[str]=['haar','mediapipe','retinaface','skin']; fps:float=5; settings:dict={}; duration:float|None=None
+    methods:list[str]=['haar','mediapipe','retinaface','skin']; fps:float=5; settings:dict={}; duration:float|None=None; name:str='' 
 @app.post('/api/frame')
 async def frame(file:UploadFile=File(...),config:str=Form('{}')):
     c=Config.model_validate_json(config); img=cv2.imdecode(np.frombuffer(await file.read(),np.uint8),cv2.IMREAD_COLOR)
@@ -59,7 +81,7 @@ async def frame(file:UploadFile=File(...),config:str=Form('{}')):
 def run(s:str,c:Config):
     p=folder(s); d=read(p); rid=uuid.uuid4().hex; target=p/(rid+'.json'); cache=p/(rid+'_frames'); cache.mkdir(); status=p/(rid+'.status.json')
     def update(x):
-        tmp=status.with_suffix('.tmp'); tmp.write_text(json.dumps(x)); tmp.replace(status)
+        write_json(status,x)
     def worker():
         cap=cv2.VideoCapture(str(p/d['file'])); rows=[]; idx=0; next_t=0.; fps=d['fps']; last=0; last_stamp=-1.; duration=c.duration if c.duration and np.isfinite(c.duration) and c.duration>0 else d.get('duration',0)
         # Browser WebM can report a bogus nominal FPS. Decode timestamps when available.
@@ -88,18 +110,25 @@ def run(s:str,c:Config):
                 if 'skin' in result and 'mask' in result['skin']:
                     (cache/f'{sample_id}_mask.png').write_bytes(base64.b64decode(result['skin'].pop('mask')))
                 rows.append({'t':t,'index':sample_id,'results':result}); last=t
-                update({'state':'running','samples':len(rows),'progress':min(.99,idx/max(1,d['frames'])) if d['frames'] else None})
-            out={'id':rid,'config':c.model_dump(),'samples':rows,'duration':duration or max(idx/fps,last_stamp+1/fps),'rate':rate}; target.write_text(json.dumps(out)); update({'state':'done','samples':len(rows),'progress':1})
-        except Exception as e: update({'state':'error','error':str(e)})
-        finally: cap.release(); active_jobs.discard(rid); cancel_jobs.discard(rid)
-    active_jobs.add(rid); update({'state':'running','samples':0,'progress':0}); d['runs'].append(rid); write(p,d); threading.Thread(target=worker,daemon=True).start(); return {'id':rid}
+                update({'state':'running','samples':len(rows),'progress':min(.99,idx/max(1,d['frames'])) if d['frames'] else None,'method_progress':{k:min(1,len(rows)/max(1,d['frames']*rate/fps)) for k in c.methods}})
+            out={'id':rid,'config':c.model_dump(),'samples':rows,'duration':duration or max(idx/fps,last_stamp+1/fps),'rate':rate}; write_json(target,out); terminal={'state':'done','samples':len(rows),'progress':1}
+        except Exception as e: terminal={'state':'error','error':str(e)}
+        finally:
+            cap.release()
+            with json_guard:
+                update(terminal); active_jobs.discard(rid); cancel_jobs.discard(rid)
+    with json_guard:
+        active_jobs.add(rid); update({'state':'running','samples':0,'progress':0}); d=read(p); d['runs'].append(rid); d.setdefault('run_names',{})[rid]=c.name.strip()[:100] or f'Analysis {len(d["runs"])}'; write(p,d)
+    threading.Thread(target=worker,daemon=True).start(); return {'id':rid,'name':d['run_names'][rid]}
 @app.get('/api/sessions/{s}/runs/{r}')
 def result(s:str,r:str):
     p=folder(s)
     if not r.isalnum() or r not in read(p)['runs']: raise HTTPException(404)
-    q=p/(r+'.status.json'); status=json.loads(q.read_text());
-    if status['state']=='running' and r not in active_jobs: status={'state':'error','error':'Analysis interrupted; start a new analysis.'}
-    return {'status':status,'result':json.loads((p/(r+'.json')).read_text()) if status['state']=='done' else None}
+    q=p/(r+'.status.json')
+    with json_guard:
+        status=read_json(q)
+        if status['state']=='running' and r not in active_jobs: status={'state':'error','error':'Analysis interrupted; start a new analysis.'}
+        return {'status':status,'result':read_json(p/(r+'.json')) if status['state']=='done' else None}
 
 @app.get('/api/sessions/{s}/runs/{r}/frame/{idx}')
 def sample_frame(s:str,r:str,idx:int,mask:bool=False):
@@ -122,9 +151,9 @@ def rerender(s:str,r:str,method:str):
     target=p/(r+'.json'); status=p/(r+'.status.json'); cache=p/(r+'_frames')
     with job_guard:
         if r in active_jobs or not target.exists(): raise HTTPException(409,'Run unavailable or busy')
-        data=json.loads(target.read_text()); active_jobs.add(r)
+        data=read_json(target); active_jobs.add(r)
     def update(d):
-        q=status.with_suffix('.tmp'); q.write_text(json.dumps(d)); q.replace(status)
+        write_json(status,d)
     def work():
         try:
             # Re-decode original video and use the original sampling timestamps and settings.
@@ -145,8 +174,49 @@ def rerender(s:str,r:str,method:str):
                 if j!=len(rows): raise RuntimeError('Could not reproduce all sample timestamps')
             finally: cap.release()
             if method not in data['config']['methods']: data['config']['methods'].append(method)
-            q=target.with_suffix('.tmp'); q.write_text(json.dumps(data)); q.replace(target)
-            update({'state':'done','samples':len(rows),'progress':1})
-        except Exception as e: update({'state':'done','samples':len(data['samples']),'progress':1,'warning':str(e)})
-        finally: active_jobs.discard(r); cancel_jobs.discard(r)
+            write_json(target,data)
+            terminal={'state':'done','samples':len(rows),'progress':1}
+        except Exception as e: terminal={'state':'done','samples':len(data['samples']),'progress':1,'warning':str(e)}
+        finally:
+            with json_guard:
+                update(terminal); active_jobs.discard(r); cancel_jobs.discard(r)
     update({'state':'running','method':method,'samples':0,'progress':0}); threading.Thread(target=work,daemon=True).start(); return {'id':r}
+
+@app.get('/api/sessions/{s}/runs/{r}/reviews')
+def get_reviews(s:str,r:str):
+    p=folder(s)
+    if not r.isalnum() or r not in read(p)['runs']: raise HTTPException(404)
+    q=p/(r+'.reviews.json')
+    return read_json(q) if q.exists() else {}
+
+@app.put('/api/sessions/{s}/runs/{r}/reviews')
+def put_reviews(s:str,r:str,reviews:dict):
+    p=folder(s)
+    if not r.isalnum() or r not in read(p)['runs']: raise HTTPException(404)
+    for i, values in reviews.items():
+        if not i.isdigit() or not isinstance(values,dict) or any(k not in METHODS or v not in ['correct','partial','wrong','uncertain'] for k,v in values.items()): raise HTTPException(400,'Invalid review')
+    with job_guard:
+        write_json(p/(r+'.reviews.json'),reviews)
+    return {'ok':True}
+
+class Rename(BaseModel):
+    name:str
+
+def clean_name(name):
+    name=name.strip()
+    if not name or len(name)>100: raise HTTPException(400,'Name must contain 1–100 characters')
+    return name
+
+@app.patch('/api/sessions/{s}')
+def rename_session(s:str,c:Rename):
+    p=folder(s)
+    with json_guard:
+        d=read(p); d['name']=clean_name(c.name); write(p,d); return d
+
+@app.patch('/api/sessions/{s}/runs/{r}')
+def rename_run(s:str,r:str,c:Rename):
+    p=folder(s)
+    with json_guard:
+        d=read(p)
+        if not r.isalnum() or r not in d['runs']: raise HTTPException(404)
+        d.setdefault('run_names',{})[r]=clean_name(c.name); write(p,d); return d
