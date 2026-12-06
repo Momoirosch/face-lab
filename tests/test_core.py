@@ -30,5 +30,15 @@ class Core(unittest.TestCase):
                     time.sleep(.05)
                 self.assertEqual(result['status']['state'],'done');self.assertEqual(len(result['result']['samples']),5)
                 self.assertEqual(c.get(f'/api/sessions/{sid}/runs/{rid}/frame/0?mask=true').status_code,200)
+                original=result['result']['samples'][0]['results']['haar']
+                self.assertEqual(c.post(f'/api/sessions/{sid}/runs/{rid}/rerender/skin').status_code,200)
+                for _ in range(100):
+                    result=c.get(f'/api/sessions/{sid}/runs/{rid}').json()
+                    if result['status']['state']!='running':break
+                    time.sleep(.05)
+                self.assertEqual(result['status']['state'],'done')
+                self.assertNotIn('warning',result['status'])
+                self.assertEqual(result['result']['samples'][0]['results']['haar'],original)
+
             finally:module.DATA=old
 if __name__=='__main__':unittest.main()

@@ -13,6 +13,9 @@ ROOT=Path(__file__).parent
 DATA=ROOT/'sessions'; DATA.mkdir(exist_ok=True)
 app=FastAPI(title='Face Lab'); app.mount('/static',StaticFiles(directory=ROOT/'static'),name='static')
 lock=threading.Lock()
+active_jobs=set()
+cancel_jobs=set()
+job_guard=threading.Lock()
 @app.get('/')
 def home(): return FileResponse(ROOT/'static/index.html')
 def folder(s):
@@ -75,7 +78,11 @@ def run(s:str,c:Config):
                 next_t+=1/rate
                 with lock:
                     processed=transform(img,c.settings)
-                    result=analyze(processed,c.methods,c.settings,include_mask=True)
+                    result={}
+                    for method in c.methods:
+                        if rid in cancel_jobs: raise InterruptedError('Cancelled')
+                        update({'state':'running','samples':len(rows),'method':method,'progress':min(.99,idx/max(1,d['frames'])),'method_progress':{k:(len(rows)+(k in result))/max(1,d['frames']*rate/fps) for k in c.methods}})
+                        result.update(analyze(processed,[method],c.settings,include_mask=True))
                 sample_id=len(rows)
                 cv2.imwrite(str(cache/f'{sample_id}.jpg'),processed,[cv2.IMWRITE_JPEG_QUALITY,95])
                 if 'skin' in result and 'mask' in result['skin']:
@@ -84,13 +91,15 @@ def run(s:str,c:Config):
                 update({'state':'running','samples':len(rows),'progress':min(.99,idx/max(1,d['frames'])) if d['frames'] else None})
             out={'id':rid,'config':c.model_dump(),'samples':rows,'duration':duration or max(idx/fps,last_stamp+1/fps),'rate':rate}; target.write_text(json.dumps(out)); update({'state':'done','samples':len(rows),'progress':1})
         except Exception as e: update({'state':'error','error':str(e)})
-        finally: cap.release()
-    update({'state':'running','samples':0,'progress':0}); d['runs'].append(rid); write(p,d); threading.Thread(target=worker,daemon=True).start(); return {'id':rid}
+        finally: cap.release(); active_jobs.discard(rid); cancel_jobs.discard(rid)
+    active_jobs.add(rid); update({'state':'running','samples':0,'progress':0}); d['runs'].append(rid); write(p,d); threading.Thread(target=worker,daemon=True).start(); return {'id':rid}
 @app.get('/api/sessions/{s}/runs/{r}')
 def result(s:str,r:str):
     p=folder(s)
     if not r.isalnum() or r not in read(p)['runs']: raise HTTPException(404)
-    q=p/(r+'.status.json'); status=json.loads(q.read_text()); return {'status':status,'result':json.loads((p/(r+'.json')).read_text()) if status['state']=='done' else None}
+    q=p/(r+'.status.json'); status=json.loads(q.read_text());
+    if status['state']=='running' and r not in active_jobs: status={'state':'error','error':'Analysis interrupted; start a new analysis.'}
+    return {'status':status,'result':json.loads((p/(r+'.json')).read_text()) if status['state']=='done' else None}
 
 @app.get('/api/sessions/{s}/runs/{r}/frame/{idx}')
 def sample_frame(s:str,r:str,idx:int,mask:bool=False):
@@ -99,3 +108,45 @@ def sample_frame(s:str,r:str,idx:int,mask:bool=False):
     q=p/(r+'_frames')/(f'{idx}_mask.png' if mask else f'{idx}.jpg')
     if not q.is_file(): raise HTTPException(404)
     return FileResponse(q)
+
+@app.post('/api/sessions/{s}/runs/{r}/cancel')
+def cancel(s:str,r:str):
+    if r not in read(folder(s))['runs']: raise HTTPException(404)
+    cancel_jobs.add(r)
+    return {'ok':True}
+
+@app.post('/api/sessions/{s}/runs/{r}/rerender/{method}')
+def rerender(s:str,r:str,method:str):
+    p=folder(s)
+    if method not in METHODS or r not in read(p)['runs'] or not r.isalnum(): raise HTTPException(404)
+    target=p/(r+'.json'); status=p/(r+'.status.json'); cache=p/(r+'_frames')
+    with job_guard:
+        if r in active_jobs or not target.exists(): raise HTTPException(409,'Run unavailable or busy')
+        data=json.loads(target.read_text()); active_jobs.add(r)
+    def update(d):
+        q=status.with_suffix('.tmp'); q.write_text(json.dumps(d)); q.replace(status)
+    def work():
+        try:
+            # Re-decode original video and use the original sampling timestamps and settings.
+            meta=read(p); cap=cv2.VideoCapture(str(p/meta['file'])); idx=0; last=-1.; rows=data['samples']; duration=data['duration']; fps=meta['frames']/duration if duration and meta['frames'] else meta['fps']; j=0
+            try:
+                while j<len(rows):
+                    if r in cancel_jobs: raise InterruptedError('Cancelled')
+                    ok,img=cap.read()
+                    if not ok: break
+                    stamp=cap.get(cv2.CAP_PROP_POS_MSEC)/1000; t=stamp if np.isfinite(stamp) and stamp>=0 and stamp>last and (not duration or stamp<=duration+1) else idx/fps
+                    if idx and t<=last: t=last+1/fps
+                    last=t; idx+=1
+                    if t+1e-6<rows[j]['t']: continue
+                    update({'state':'running','method':method,'samples':j,'progress':j/max(1,len(rows)),'method_progress':{method:j/max(1,len(rows))}})
+                    with lock: result=analyze(transform(img,data['config']['settings']),[method],data['config']['settings'])[method]
+                    if 'mask' in result: (cache/f"{rows[j]['index']}_mask.png").write_bytes(base64.b64decode(result.pop('mask')))
+                    rows[j]['results'][method]=result; j+=1
+                if j!=len(rows): raise RuntimeError('Could not reproduce all sample timestamps')
+            finally: cap.release()
+            if method not in data['config']['methods']: data['config']['methods'].append(method)
+            q=target.with_suffix('.tmp'); q.write_text(json.dumps(data)); q.replace(target)
+            update({'state':'done','samples':len(rows),'progress':1})
+        except Exception as e: update({'state':'done','samples':len(data['samples']),'progress':1,'warning':str(e)})
+        finally: active_jobs.discard(r); cancel_jobs.discard(r)
+    update({'state':'running','method':method,'samples':0,'progress':0}); threading.Thread(target=work,daemon=True).start(); return {'id':r}

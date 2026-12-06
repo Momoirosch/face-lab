@@ -8,3 +8,5 @@ deepface==0.0.93
 retina-face==0.0.17
 tensorflow==2.16.1
 tf-keras==2.16.0
+
+httpx==0.28.1

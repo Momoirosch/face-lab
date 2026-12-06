@@ -1,79 +1,51 @@
-# Private experiments and user data
+# Private experiments and exports (never commit)
 /sessions/
 /exports/
 /recordings/
-/uploads/
-/screenshots/
-/results/
-/data/private/
-
-# Images, recordings and generated exports
 *.webm
 *.mp4
 *.mov
 *.avi
 *.mkv
-*.m4v
-*.wav
 *.png
 *.jpg
 *.jpeg
 *.gif
-*.webp
-*.bmp
 *.csv
 *.zip
-
-# Python virtual environments
+# Models / local environments
 .venv/
-.venv-*/
 venv/
-venv-*/
-venv*/
-env/
-ENV/
-
-# Python caches and build files
-__pycache__/
-*.py[cod]
-.pytest_cache/
-.mypy_cache/
-.ruff_cache/
-*.egg-info/
-build/
-dist/
-.coverage
-htmlcov/
-
-# AI models and downloaded weights
 .deepface/
-.cache/
-models/
-weights/
 *.h5
-*.keras
 *.onnx
 *.tflite
 *.pth
-*.pt
-*.safetensors
-
-# Local configuration and secrets
+__pycache__/
+*.py[cod]
+.pytest_cache/
 .env
-.env.*
-!.env.example
-
-# Editor settings
 .vscode/
 .idea/
-
-# Temporary files
-/tmp/
-/temp/
-*.tmp
-*.log
-
-# Operating system files
 .DS_Store
 Thumbs.db
-desktop.ini
+*.webp
+*.bmp
+*.wav
+*.m4v
+.venv-*/
+venv*/
+env/
+ENV/
+.cache/
+weights/
+*.keras
+*.pt
+*.safetensors
+/tmp/
+/temp/
+/uploads/
+/screenshots/
+/results/
+*.log
+*.tmp
