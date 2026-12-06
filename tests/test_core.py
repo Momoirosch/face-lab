@@ -1,0 +1,34 @@
+import unittest, tempfile, pathlib, time
+import cv2, numpy as np
+from detectors import transform, analyze
+from fastapi.testclient import TestClient
+import app as module
+class Core(unittest.TestCase):
+    def test_transform(self):
+        x=np.zeros((40,60,3),np.uint8); x[:,0]=255
+        self.assertTrue(np.array_equal(transform(x,{}),x))
+        self.assertTrue(np.array_equal(transform(x,{'flipH':True}),x[:,::-1]))
+        self.assertTrue(np.array_equal(transform(x,{'noise':10}),transform(x,{'noise':10})))
+    def test_detectors(self):
+        r=analyze(np.zeros((80,80,3),np.uint8),['haar','skin'],{})
+        self.assertEqual(r['haar']['boxes'],[]);self.assertEqual(r['skin']['coverage'],0);self.assertIn('mask',r['skin'])
+    def test_api(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            old=module.DATA;module.DATA=pathlib.Path(tmp)/'sessions';module.DATA.mkdir()
+            try:
+                c=TestClient(module.app);self.assertEqual(c.get('/').status_code,200)
+                x=np.zeros((80,80,3),np.uint8); png=cv2.imencode('.png',x)[1].tobytes()
+                r=c.post('/api/frame',files={'file':('a.png',png)},data={'config':'{"methods":["haar","skin"]}'});self.assertEqual(r.status_code,200);self.assertIn('transformed',r.json())
+                p=pathlib.Path(tmp)/'test.avi';v=cv2.VideoWriter(str(p),cv2.VideoWriter_fourcc(*'MJPG'),10,(80,80))
+                for _ in range(10):v.write(x)
+                v.release()
+                r=c.post('/api/sessions',files={'file':('test.avi',p.read_bytes())},data={'name':'synthetic'});self.assertEqual(r.status_code,200); sid=r.json()['id']
+                rid=c.post(f'/api/sessions/{sid}/analyze',json={'methods':['haar','skin'],'fps':5}).json()['id']
+                for _ in range(100):
+                    result=c.get(f'/api/sessions/{sid}/runs/{rid}').json()
+                    if result['status']['state']!='running':break
+                    time.sleep(.05)
+                self.assertEqual(result['status']['state'],'done');self.assertEqual(len(result['result']['samples']),5)
+                self.assertEqual(c.get(f'/api/sessions/{sid}/runs/{rid}/frame/0?mask=true').status_code,200)
+            finally:module.DATA=old
+if __name__=='__main__':unittest.main()

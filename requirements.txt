@@ -1,0 +1,10 @@
+fastapi==0.115.12
+uvicorn==0.34.2
+python-multipart==0.0.20
+numpy==1.26.4
+opencv-contrib-python==4.10.0.84
+mediapipe==0.10.21
+deepface==0.0.93
+retina-face==0.0.17
+tensorflow==2.16.1
+tf-keras==2.16.0
