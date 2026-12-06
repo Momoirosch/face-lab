@@ -1,3 +1,5 @@
+import os
+os.environ["TF_USE_LEGACY_KERAS"] = "1"  # Must precede any TensorFlow import.
 import cv2, numpy as np, time, base64
 METHODS=['haar','mediapipe','retinaface','skin','expression']
 haar=cv2.CascadeClassifier(cv2.data.haarcascades+'haarcascade_frontalface_default.xml')

@@ -1,3 +1,5 @@
+import os
+os.environ["TF_USE_LEGACY_KERAS"] = "1"  # Must precede any TensorFlow import.
 from pathlib import Path
 import json, uuid, time, os, threading, base64
 from datetime import datetime
@@ -30,15 +32,19 @@ async def save(file:UploadFile=File(...),name:str=Form('Experiment')):
     s=uuid.uuid4().hex; p=DATA/s; p.mkdir(); path=p/('original'+ext)
     with path.open('wb') as f:
         while chunk:=await file.read(1024*1024): f.write(chunk)
-    cap=cv2.VideoCapture(str(path)); ok,frame=cap.read(); fps=cap.get(cv2.CAP_PROP_FPS); count=cap.get(cv2.CAP_PROP_FRAME_COUNT); cap.release()
+    cap=cv2.VideoCapture(str(path)); ok,frame=cap.read(); fps=cap.get(cv2.CAP_PROP_FPS); count=cap.get(cv2.CAP_PROP_FRAME_COUNT); 
+    if ok and (not np.isfinite(count) or count<=0 or count>1e7):
+        count=1
+        while cap.grab(): count+=1
+    cap.release()
     if not ok:
         path.unlink(); p.rmdir(); raise HTTPException(400,'Video could not be decoded')
-    d=dict(id=s,name=name,created=datetime.now().isoformat(),file=path.name,fps=fps if fps>0 else 30,width=frame.shape[1],height=frame.shape[0],frames=int(count) if count>0 else 0,runs=[]); write(p,d); return d
+    d=dict(id=s,name=name,created=datetime.now().isoformat(),file=path.name,fps=fps if fps>0 else 30,width=frame.shape[1],height=frame.shape[0],frames=int(count) if count>0 else 0,duration=float(count/(fps if fps>0 else 30)) if count>0 else 0,runs=[]); write(p,d); return d
 @app.get('/api/sessions/{s}/video')
 def video(s:str):
     p=folder(s); return FileResponse(p/read(p)['file'])
 class Config(BaseModel):
-    methods:list[str]=['haar','mediapipe','retinaface','skin']; fps:float=5; settings:dict={}
+    methods:list[str]=['haar','mediapipe','retinaface','skin']; fps:float=5; settings:dict={}; duration:float|None=None
 @app.post('/api/frame')
 async def frame(file:UploadFile=File(...),config:str=Form('{}')):
     c=Config.model_validate_json(config); img=cv2.imdecode(np.frombuffer(await file.read(),np.uint8),cv2.IMREAD_COLOR)
@@ -52,12 +58,19 @@ def run(s:str,c:Config):
     def update(x):
         tmp=status.with_suffix('.tmp'); tmp.write_text(json.dumps(x)); tmp.replace(status)
     def worker():
-        cap=cv2.VideoCapture(str(p/d['file'])); rows=[]; idx=0; next_t=0.; fps=d['fps']; rate=max(.2,min(c.fps,fps)); last=0
+        cap=cv2.VideoCapture(str(p/d['file'])); rows=[]; idx=0; next_t=0.; fps=d['fps']; last=0; last_stamp=-1.; duration=c.duration if c.duration and np.isfinite(c.duration) and c.duration>0 else d.get('duration',0)
+        # Browser WebM can report a bogus nominal FPS. Decode timestamps when available.
+        if duration and d['frames']>0: fps=d['frames']/duration
+        rate=max(.2,min(c.fps,fps))
         try:
             while True:
                 ok,img=cap.read()
                 if not ok: break
-                t=idx/fps; idx+=1
+                stamp=cap.get(cv2.CAP_PROP_POS_MSEC)/1000
+                fallback=idx/fps
+                t=stamp if np.isfinite(stamp) and stamp>=0 and stamp>last_stamp and (not duration or stamp<=duration+1) else fallback
+                if idx and t<=last_stamp: t=last_stamp+1/fps
+                last_stamp=t; idx+=1
                 if t+1e-6<next_t: continue
                 next_t+=1/rate
                 with lock:
@@ -69,7 +82,7 @@ def run(s:str,c:Config):
                     (cache/f'{sample_id}_mask.png').write_bytes(base64.b64decode(result['skin'].pop('mask')))
                 rows.append({'t':t,'index':sample_id,'results':result}); last=t
                 update({'state':'running','samples':len(rows),'progress':min(.99,idx/max(1,d['frames'])) if d['frames'] else None})
-            out={'id':rid,'config':c.model_dump(),'samples':rows,'duration':last,'rate':rate}; target.write_text(json.dumps(out)); update({'state':'done','samples':len(rows),'progress':1})
+            out={'id':rid,'config':c.model_dump(),'samples':rows,'duration':duration or max(idx/fps,last_stamp+1/fps),'rate':rate}; target.write_text(json.dumps(out)); update({'state':'done','samples':len(rows),'progress':1})
         except Exception as e: update({'state':'error','error':str(e)})
         finally: cap.release()
     update({'state':'running','samples':0,'progress':0}); d['runs'].append(rid); write(p,d); threading.Thread(target=worker,daemon=True).start(); return {'id':rid}
